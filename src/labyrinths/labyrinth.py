@@ -8,6 +8,7 @@ from regions import RegionManager, PolygonRegion, CircleRegion, CircularFraction
 import numpy as np
 import cv2
 import os
+import bisect
 from logic import EventLogic
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -103,11 +104,22 @@ class Labyrinth:
 		self.mog_history        = mog_history
 		self.fps                = 0  # se sobreescribe al abrir el video en RunExperiment
 
+		# Parametros extra del tracker (max_jump, reacquire_frames, ...). Los
+		# llena input_loader; si esta vacio el tracker usa sus defaults.
+		self.tracker_params     = {}
+		# Parametros de la logica de eventos y de la mascara valida.
+		self.min_entry_time     = 0.5
+		self.min_entry_distance = 10.0
+		self.max_gap            = 1.0
+		self.valid_mask_margin  = 120
+
 		self._validate_inputs()
 
 		self.trajectory_x    = []
 		self.trajectory_y    = []
 		self.trajectory_time = []
+		# Índices de trayectoria donde comienza un segmento nuevo tras una readquisición.
+		self.trajectory_breaks = []
 		self.results         = {}
 
 	# ------------------------------------------------------------------
@@ -199,6 +211,45 @@ class Labyrinth:
 	# Métodos comunes a todos los laberintos
 	# ------------------------------------------------------------------
 
+	def tracker_kwargs(self) -> dict:
+		"""Devuelve los argumentos para construir un ``MouseTracker``.
+
+		Es la unica fuente de verdad: ``RunExperiment``, el motor frame a frame
+		y ``test_params`` construyen el tracker con ``MouseTracker(**kwargs)``.
+
+		Returns:
+			Diccionario con los parametros basicos del laberinto mas los
+			extras de ``tracker_params``.
+		"""
+		kwargs = dict(
+			min_area=self.min_detection_area,
+			kernel_size=self.kernel_size,
+			blur_size=self.blur_size,
+			mog_threshold=self.mog_threshold,
+			recording_lr=self.recording_lr,
+			use_csrt=self.use_csrt,
+			mog_history=self.mog_history,
+		)
+		kwargs.update(self.tracker_params)
+		return kwargs
+
+	def build_logic(self, hitbox_size: int | None = None) -> EventLogic:
+		"""Construye el ``EventLogic`` con los parametros del laberinto.
+
+		Args:
+			hitbox_size: Semilado de la hitbox. Si es None usa ``self.hitbox_size``.
+
+		Returns:
+			Un ``EventLogic`` nuevo.
+		"""
+		return EventLogic(
+			self.regions,
+			hitbox_size=self.hitbox_size if hitbox_size is None else hitbox_size,
+			min_entry_time=self.min_entry_time,
+			min_entry_distance=self.min_entry_distance,
+			max_gap=self.max_gap,
+		)
+
 	def get_position(self, position: tuple | None, time: float) -> None:
 		"""Almacena la posición y el tiempo del frame actual en la trayectoria.
 
@@ -217,46 +268,46 @@ class Labyrinth:
 		self.trajectory_time.append(time)
 
 	def get_total_distance(self, start_frame: int = 0, end_frame: int = None) -> float:
-		"""Calcula la distancia total recorrida en píxeles dentro de un rango de frames.
+		"""Calcula la distancia total recorrida en pixeles dentro de un rango de frames.
 
-		Los frames de entrada son absolutos del video. Internamente se convierten
-		a índices relativos de la trayectoria, que empieza en ``start_time * fps``.
+		Los frames de entrada son absolutos del video. El rango se convierte a
+		segundos (``frame / fps``) y se seleccionan los puntos de la trayectoria
+		cuyo timestamp cae en ese intervalo. Asi el resultado no depende de que
+		la trayectoria tenga huecos por frames sin deteccion.
+
+		Los pasos que cruzan un corte de ``trajectory_breaks`` (readquisicion
+		lejos del ultimo punto) no se suman.
 
 		Args:
 			start_frame: Frame absoluto del video desde el cual empezar.
-			end_frame: Frame absoluto del video hasta el cual contar. None
-				procesa hasta el último punto de la trayectoria.
+			end_frame: Frame absoluto del video hasta el cual contar (incluido).
+				None procesa hasta el ultimo punto de la trayectoria.
 
 		Returns:
-			Distancia total en píxeles. Retorna 0.0 si no hay suficientes puntos.
+			Distancia total en pixeles. Retorna 0.0 si no hay suficientes puntos.
 		"""
-		trajectory = list(zip(self.trajectory_x, self.trajectory_y))
-
-		if len(trajectory) <= 1:
+		n = len(self.trajectory_x)
+		if n <= 1:
 			return 0.0
 
-		# Convertir frames absolutos a índices relativos de la trayectoria
-		recording_start = int(self.start_time * self.fps)
-
-		if end_frame is None:
-			end_frame = len(trajectory)
+		times = self.trajectory_time
+		eps = 1e-9
+		if self.fps and self.fps > 0:
+			lo = bisect.bisect_left(times, start_frame / self.fps - eps) if start_frame else 0
+			hi = n if end_frame is None else bisect.bisect_right(times, end_frame / self.fps + eps)
 		else:
-			end_frame = max(0, end_frame - recording_start)
+			lo, hi = 0, n
 
-		start_frame = max(0, start_frame - recording_start)
-		end_frame   = min(len(trajectory), end_frame)
-
-		trajectory_filtered = trajectory[start_frame:end_frame]
-
+		breaks = set(self.trajectory_breaks)
 		total_distance = 0.0
-		for i in range(1, len(trajectory_filtered)):
-			pt1 = trajectory_filtered[i - 1]
-			pt2 = trajectory_filtered[i]
-			dx  = pt2[0] - pt1[0]
-			dy  = pt2[1] - pt1[1]
+		for i in range(lo + 1, hi):
+			if i in breaks:
+				continue
+			dx = self.trajectory_x[i] - self.trajectory_x[i - 1]
+			dy = self.trajectory_y[i] - self.trajectory_y[i - 1]
 			total_distance += np.sqrt(dx * dx + dy * dy)
 
-		return total_distance
+		return float(total_distance)
 
 	def write_results(
 		self,
@@ -275,7 +326,9 @@ class Labyrinth:
 
 		Args:
 			all_results: ``{nombre_video: events_on_each_region}``.
-			all_trajectories: ``{nombre_video: (trajectory_x, trajectory_y)}``.
+			all_trajectories: ``{nombre_video: (trajectory_x, trajectory_y,
+				trajectory_breaks, trajectory_time)}``. Los dos ultimos elementos
+				son opcionales por compatibilidad.
 			all_video_paths: ``{nombre_video: ruta_absoluta}``.
 			all_first_frames: ``{nombre_video: primer_frame}``.
 			all_start_times: ``{nombre_video: start_time}``.
@@ -289,10 +342,20 @@ class Labyrinth:
 
 		for video_name, events_on_each_region in all_results.items():
 
-			traj_x, traj_y    = all_trajectories[video_name]
+			trajectory_data = all_trajectories[video_name]
+			traj_x, traj_y = trajectory_data[:2]
+			trajectory_breaks = trajectory_data[2] if len(trajectory_data) > 2 else []
 			self.trajectory_x = traj_x
 			self.trajectory_y = traj_y
+			self.trajectory_breaks = trajectory_breaks
 			self.start_time   = all_start_times[video_name]
+			# Tiempos de cada punto (4to elemento). Si no vienen, se asume una
+			# posicion por frame a partir del inicio del registro.
+			if len(trajectory_data) > 3:
+				self.trajectory_time = list(trajectory_data[3])
+			elif self.fps:
+				first = int(self.start_time * self.fps)
+				self.trajectory_time = [(first + k) / self.fps for k in range(len(traj_x))]
 
 			ws = wb.create_sheet(title=video_name[:31])
 
@@ -307,6 +370,7 @@ class Labyrinth:
 				video_name, traj_x, traj_y, total_distance,
 				all_first_frames[video_name],
 				os.path.dirname(all_video_paths[video_name]),
+				trajectory_breaks=trajectory_breaks,
 			)
 
 		# Heatmap combinado con todas las trayectorias
@@ -410,7 +474,7 @@ class Labyrinth:
 		for i in range(len(enter_frames)):
 			duration = (exit_frames[i] - enter_frames[i]) / self.fps
 			distance = self.get_total_distance(start_frame=enter_frames[i], end_frame=exit_frames[i])
-			if distance < 10.0: # Agregar si hace falta  and duration < 1.0
+			if distance < self.min_entry_distance: # Agregar si hace falta  and duration < 1.0
 				continue
 			event_list.append((duration, distance))
 			enter_frames_filtered.append(enter_frames[i])
@@ -516,6 +580,7 @@ class Labyrinth:
 		total_distance: float,
 		first_frame: np.ndarray,
 		output_dir: str,
+		trajectory_breaks: list | None = None,
 	) -> None:
 		"""Guarda una imagen PNG de la trayectoria completa sobre el primer frame.
 
@@ -536,7 +601,10 @@ class Labyrinth:
 		for region in self.regions.regions:
 			region.draw(background, (0, 255, 0), 2)
 
+		breaks = set(trajectory_breaks or [])
 		for i in range(1, len(trajectory)):
+			if i in breaks:
+				continue
 			cv2.line(background, trajectory[i - 1], trajectory[i], (255, 0, 255), 2)
 
 		cv2.putText(background, f"Distancia: {total_distance:.0f} px",
@@ -565,30 +633,37 @@ class Labyrinth:
 		return canvas, height, width
 
 	def get_valid_mask(self, height: int, width: int) -> np.ndarray:
-		"""Genera una máscara binaria del área válida del laberinto.
+		"""Genera una mascara binaria del area valida del laberinto.
 
-		Combina las máscaras de todas las regiones con una dilatación generosa
-		para cubrir también los pasillos y el centro del laberinto, que no
-		forman parte de ninguna región de interés pero sí son zona válida de
-		movimiento.
+		Une las mascaras de todas las regiones, rellena los huecos internos
+		(por ejemplo el centro de la cruz, que no es region pero si zona de
+		movimiento) y dilata ``valid_mask_margin`` pixeles para cubrir pasillos
+		y bordes. Con ``valid_mask_margin=120`` se obtiene la cobertura que
+		daba la dilatacion fija anterior; bajarlo hace la mascara mas estricta.
 
-		Las subclases pueden sobreescribir este método para una máscara más
-		precisa si la dilatación genérica no es suficiente.
+		Las subclases pueden sobreescribir este metodo para una mascara mas
+		precisa si la dilatacion generica no es suficiente.
 
 		Args:
-			height (int): Alto del frame en píxeles.
-			width (int): Ancho del frame en píxeles.
+			height (int): Alto del frame en pixeles.
+			width (int): Ancho del frame en pixeles.
 
 		Returns:
-			np.ndarray: Array uint8 con 255 en la zona válida y 0 fuera.
+			np.ndarray: Array uint8 con 255 en la zona valida y 0 fuera.
 		"""
 		mask = np.zeros((height, width), dtype=np.uint8)
 		for region in self.regions.regions:
 			region_mask = region.mask((height, width))
 			mask = cv2.bitwise_or(mask, region_mask)
-		# Dilatar generosamente para cubrir pasillos y zona central
-		kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (80, 80))
-		mask = cv2.dilate(mask, kernel, iterations=3)
+
+		# Rellenar huecos internos (centro de la cruz, etc.)
+		contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+		cv2.drawContours(mask, contours, -1, 255, -1)
+
+		margin = int(self.valid_mask_margin)
+		if margin > 0:
+			kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1, 2 * margin + 1))
+			mask = cv2.dilate(mask, kernel)
 		return mask
 
 	def draw_arena_outline(self, canvas: np.ndarray) -> None:
@@ -625,11 +700,15 @@ class Labyrinth:
 			con más de un punto.
 		"""
 		density = np.zeros((height, width), dtype=np.float32)
-		for traj_x, traj_y in all_trajectories.values():
+		for trajectory_data in all_trajectories.values():
+			traj_x, traj_y = trajectory_data[:2]
+			breaks = set(trajectory_data[2]) if len(trajectory_data) > 2 else set()
 			if len(traj_x) <= 1:
 				continue
 			trajectory = list(zip(traj_x, traj_y))
 			for j in range(1, len(trajectory)):
+				if j in breaks:
+					continue
 				cv2.line(density, trajectory[j - 1], trajectory[j], color=1.0, thickness=1)
 
 		if density.max() == 0:

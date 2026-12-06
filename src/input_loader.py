@@ -37,10 +37,37 @@ _TRACKER_DEFAULTS: dict[str, object] = {
     "blur_size":          0,
     "mog_threshold":      30,
     "recording_lr":       0.002,
-    "use_csrt":           False,
+    "use_csrt":           True,
     "mog_history":        500,
     "end_time":           None,
 }
+
+
+# Parametros avanzados del tracker (ver MouseTracker). Solo se pasan si aparecen
+# en el JSON; si no, el tracker usa sus propios defaults. Son los que se afinan
+# con test_params.py.
+_TRACKER_EXTRA_KEYS: tuple[str, ...] = (
+    "max_jump",
+    "max_missing_frames",
+    "csrt_reinit_dist",
+    "confirm_dist",
+    "min_confirm_frames",
+    "reacquire_frames",
+    "confirm_gap",
+)
+
+# Parametros de la logica de eventos y de la mascara valida (atributos del Labyrinth).
+_LABYRINTH_EXTRA_KEYS: tuple[str, ...] = (
+    "min_entry_time",
+    "min_entry_distance",
+    "max_gap",
+    "valid_mask_margin",
+)
+
+_REQUIRED_KEYS: tuple[str, ...] = (
+    "labyrinth_type", "video_path", "treatment", "subject_id",
+    "start_time", "regions", "min_detection_area", "hitbox_size",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -119,9 +146,26 @@ def load_experiment(json_path: str | Path):
             "blur_size":          9,               // * default 0
             "mog_threshold":      35,              // * default 30
             "recording_lr":       0.003,           // * default 0.002
-            "use_csrt":           false,           // * default false
-            "mog_history":        500              // * default 500
+            "use_csrt":           true,            // * default true
+            "mog_history":        500,             // * default 500
+
+            // Avanzados del tracker (* si faltan se usan los defaults de MouseTracker)
+            "max_jump":           100,
+            "max_missing_frames": 5,
+            "csrt_reinit_dist":   60,
+            "confirm_dist":       50,
+            "min_confirm_frames": 2,
+            "reacquire_frames":   5,
+            "confirm_gap":        2,
+
+            // Logica de eventos y mascara (* defaults: 0.5, 10.0, 1.0, 120)
+            "min_entry_time":     0.5,             // s minimos para contar una entrada
+            "min_entry_distance": 10.0,            // px minimos recorridos dentro
+            "max_gap":            1.0,             // s sin posicion que cierran un evento
+            "valid_mask_margin":  120              // px de margen alrededor de las regiones
         }
+
+    El JSON no admite comentarios: los ``//`` de arriba son solo explicativos.
 
     Args:
         json_path: Ruta al archivo ``.json`` de configuración del experimento.
@@ -143,10 +187,14 @@ def load_experiment(json_path: str | Path):
         cfg = json.load(f)
 
     # --- Claves obligatorias ---
-    _require_keys(cfg, [
-        "labyrinth_type", "video_path", "treatment", "subject_id",
-        "start_time", "regions", "min_detection_area", "hitbox_size",
-    ])
+    _require_keys(cfg, list(_REQUIRED_KEYS))
+
+    # --- Avisar de claves que no se reconocen (casi siempre es un typo) ---
+    known = (set(_REQUIRED_KEYS) | set(_TRACKER_DEFAULTS)
+             | set(_TRACKER_EXTRA_KEYS) | set(_LABYRINTH_EXTRA_KEYS))
+    unknown = sorted(k for k in cfg if k not in known)
+    if unknown:
+        print(f"[ADVERTENCIA] Claves desconocidas en el JSON (se ignoran): {unknown}")
 
     labyrinth_type = cfg["labyrinth_type"]
     if labyrinth_type not in _LABYRINTH_REGISTRY:
@@ -157,7 +205,7 @@ def load_experiment(json_path: str | Path):
 
     # --- Construir regiones ---
     if not cfg["regions"]:
-        raise ValueError("El campo 'regions' no puede estar vacío.")
+        raise ValueError("El campo 'regions' no puede estar vacio.")
 
     regions = RegionManager([_build_region(r) for r in cfg["regions"]])
 
@@ -166,16 +214,24 @@ def load_experiment(json_path: str | Path):
 
     # --- Instanciar el Labyrinth ---
     LabyrinthClass = _LABYRINTH_REGISTRY[labyrinth_type]
-    return LabyrinthClass(
-        video_path=cfg["video_path"],
-        treatment=cfg["treatment"],
-        subject_id=cfg["subject_id"],
+    labyrinth = LabyrinthClass(
+        video_path=str(cfg["video_path"]),
+        treatment=str(cfg["treatment"]),
+        subject_id=str(cfg["subject_id"]),
         regions=regions,
         min_detection_area=int(cfg["min_detection_area"]),
         hitbox_size=int(cfg["hitbox_size"]),
         start_time=float(cfg["start_time"]),
         **opts,
     )
+
+    # --- Parametros avanzados: solo los que vienen en el JSON ---
+    labyrinth.tracker_params = {k: cfg[k] for k in _TRACKER_EXTRA_KEYS if k in cfg}
+    for key in _LABYRINTH_EXTRA_KEYS:
+        if key in cfg:
+            setattr(labyrinth, key, cfg[key])
+
+    return labyrinth
 
 
 # ---------------------------------------------------------------------------

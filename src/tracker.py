@@ -57,6 +57,21 @@ class MouseTracker:
 			un movimiento grande o una re-inicialización de CSRT. Con el
 			valor por defecto (2), un falso positivo de 1 frame queda
 			silenciado sin introducir retardo perceptible en el tracking real.
+		reacquire_frames (int): Frames consecutivos, en el mismo vecindario,
+			que se exigen para readquirir al raton cuando se le perdio por mas
+			de ``max_missing_frames`` frames. En ese estado "perdido" se ignora
+			el filtro de salto (``max_jump``) para que el raton pueda
+			reaparecer lejos del ultimo punto conocido sin quedar rechazado
+			para siempre.
+		confirm_gap (int): Frames sin deteccion que se toleran con un candidato
+			de confirmacion pendiente antes de descartarlo. Evita que la
+			confirmacion junte frames que no son consecutivos.
+		debug (bool): Si True guarda en ``debug_log`` una fila por frame grabado
+			con el estado interno del tracker (para diagnosticar atascos).
+		trajectory_breaks (list[int]): Indices de ``trajectory`` donde empieza
+			un tramo nuevo tras readquirir al raton lejos del ultimo punto
+			(salto mayor a ``max_jump``). El paso hacia ese indice no es un
+			desplazamiento real y no debe sumarse a distancias ni dibujarse.
 	"""
 
 	def __init__(
@@ -72,7 +87,10 @@ class MouseTracker:
 		use_csrt: bool = True,
 		csrt_reinit_dist: int = 60,
 		confirm_dist: int = 50,
-		min_confirm_frames: int = 2,
+		min_confirm_frames: int = 2, # Este es como el mejor no tocar
+		reacquire_frames: int = 5,
+		confirm_gap: int = 2,
+		debug: bool = False,
 	):
 		"""Inicializa el tracker híbrido.
 
@@ -97,6 +115,11 @@ class MouseTracker:
 				confirmación en frames consecutivos antes de aceptarse.
 			min_confirm_frames: Frames consecutivos requeridos para confirmar
 				un movimiento grande o re-init de CSRT.
+			reacquire_frames: Frames consecutivos requeridos para readquirir
+				al raton tras perderlo por mas de max_missing_frames frames.
+			confirm_gap: Frames sin deteccion tolerados con un candidato de
+				confirmacion pendiente. 0 exige frames estrictamente consecutivos.
+			debug: Si True llena ``debug_log`` con el estado de cada frame grabado.
 		"""
 		self.bg = cv2.createBackgroundSubtractorMOG2(
 			history=mog_history,
@@ -114,8 +137,15 @@ class MouseTracker:
 		self.csrt_reinit_dist = csrt_reinit_dist
 		self.confirm_dist     = confirm_dist
 		self.min_confirm_frames = min_confirm_frames
+		self.reacquire_frames = reacquire_frames
+		self.confirm_gap      = confirm_gap
+		self.debug            = debug
+		# Filas: (n, missing_frames, perdido, mog2, csrt, final, resultado, motivo)
+		self.debug_log: list  = []
+		self._dbg: dict       = {}
 
 		self.trajectory: list                   = []
+		self.trajectory_breaks: list            = []
 		self.recording: bool                    = False
 		self._last_known_position: tuple | None = None
 		self._missing_frames: int               = 0
@@ -134,6 +164,7 @@ class MouseTracker:
 		# Filtro de confirmación para posiciones de la trayectoria.
 		self._candidate_pos: tuple | None = None
 		self._candidate_frames: int       = 0
+		self._candidate_gap: int          = 0
 
 		# Filtro de confirmación para re-inicialización de CSRT.
 		self._reinit_candidate_pos: tuple | None = None
@@ -153,10 +184,10 @@ class MouseTracker:
 		"""
 		self.valid_mask = mask
 		if mask is not None:
-			print(f"[Tracker] valid_mask — shape={mask.shape}, "
-				  f"píxeles válidos={cv2.countNonZero(mask)}")
+			print(f"[Tracker] valid_mask - shape={mask.shape}, "
+				  f"pixeles validos={cv2.countNonZero(mask)}")
 		else:
-			print("[Tracker] valid_mask=None — se usará margen de borde por defecto")
+			print("[Tracker] valid_mask=None - se usara margen de borde por defecto")
 
 	def _get_active_mask(self, h: int, w: int) -> np.ndarray:
 		"""Retorna la máscara activa para el frame actual.
@@ -193,6 +224,7 @@ class MouseTracker:
 		self._csrt_check_frames     = 0
 		self._candidate_pos         = None
 		self._candidate_frames      = 0
+		self._candidate_gap         = 0
 		self._reinit_candidate_pos    = None
 		self._reinit_candidate_frames = 0
 
@@ -255,8 +287,9 @@ class MouseTracker:
 		if not candidates:
 			return None, None, fgmask
 
-		# Selección: más cercano a _last_known_position, o más grande
-		if self._last_known_position is not None:
+		# Selección: más cercano a _last_known_position, o más grande. Si el
+		# raton esta perdido, ese ancla esta desactualizada: se usa el mas grande.
+		if self._last_known_position is not None and not self._lost():
 			lx, ly = self._last_known_position
 			best = min(candidates, key=lambda c: (c[0] - lx) ** 2 + (c[1] - ly) ** 2)
 		else:
@@ -288,7 +321,7 @@ class MouseTracker:
 				self.use_csrt = False
 				self._csrt_initialized = False
 				print(f"[CSRT] Auto-desactivado: {self._csrt_reinit_count} re-inits "
-					  f"en primeros {self._csrt_check_frames} frames — usando solo MOG2")
+					  f"en primeros {self._csrt_check_frames} frames - usando solo MOG2")
 				return
 
 		self._csrt = cv2.TrackerCSRT_create() # type: ignore
@@ -332,13 +365,22 @@ class MouseTracker:
 	# Filtro de confirmación
 	# ------------------------------------------------------------------
 
+	def _lost(self) -> bool:
+		"""Indica si se perdio al raton por mas de ``max_missing_frames`` frames.
+
+		Returns:
+			bool: True si ``_missing_frames`` supera ``max_missing_frames``.
+		"""
+		return self._missing_frames > self.max_missing_frames
+
 	def _apply_confirmation(self, pos: tuple) -> tuple | None:
 		"""Filtra detecciones falsas puntuales mediante confirmación multi-frame.
 
 		Si la nueva posición implica un movimiento grande (>= ``confirm_dist``
 		respecto a la última posición aceptada), se bufferiza como candidata.
 		Solo se acepta cuando la detección sigue en el mismo vecindario durante
-		``min_confirm_frames`` frames consecutivos.
+		``min_confirm_frames`` frames consecutivos (``reacquire_frames`` si el
+		raton esta perdido).
 
 		Movimientos pequeños (<``confirm_dist``) se aceptan directamente, lo que
 		garantiza que el tracking normal continuo no introduce ningún retardo.
@@ -354,6 +396,7 @@ class MouseTracker:
 			# Sin ancla — aceptar directamente (primer frame grabado)
 			self._candidate_pos    = None
 			self._candidate_frames = 0
+			self._candidate_gap    = 0
 			return pos
 
 		dist = np.hypot(
@@ -365,9 +408,11 @@ class MouseTracker:
 			# Movimiento pequeño — aceptar de inmediato, limpiar candidato pendiente
 			self._candidate_pos    = None
 			self._candidate_frames = 0
+			self._candidate_gap    = 0
 			return pos
 
 		# Movimiento grande — requiere confirmación
+		needed = self.reacquire_frames if self._lost() else self.min_confirm_frames
 		if self._candidate_pos is not None:
 			candidate_dist = np.hypot(
 				pos[0] - self._candidate_pos[0],
@@ -376,8 +421,9 @@ class MouseTracker:
 			if candidate_dist < self.confirm_dist:
 				# El detector sigue apuntando al mismo candidato → confirmar
 				self._candidate_frames += 1
+				self._candidate_gap = 0
 				self._candidate_pos = pos  # actualizar al centroide más reciente
-				if self._candidate_frames >= self.min_confirm_frames:
+				if self._candidate_frames >= needed:
 					# Confirmado: aceptar y limpiar buffer
 					self._candidate_pos    = None
 					self._candidate_frames = 0
@@ -387,13 +433,50 @@ class MouseTracker:
 			# El candidato cambió de lugar: reiniciar buffer con la nueva posición
 		self._candidate_pos    = pos
 		self._candidate_frames = 1
+		self._candidate_gap    = 0
 		return None  # Esperando confirmación
+
+	def _note_gap(self) -> None:
+		"""Registra un frame sin posicion utilizable con candidato pendiente.
+
+		Si ya se acumularon mas de ``confirm_gap`` frames sin deteccion, el
+		candidato se descarta: la confirmacion exige frames casi consecutivos.
+		"""
+		if self._candidate_pos is None:
+			return
+		self._candidate_gap += 1
+		if self._candidate_gap > self.confirm_gap:
+			self._candidate_pos    = None
+			self._candidate_frames = 0
+			self._candidate_gap    = 0
 
 	# ------------------------------------------------------------------
 	# Loop principal
 	# ------------------------------------------------------------------
 
 	def locate(self, gray_frame: np.ndarray) -> tuple:
+		"""Localiza la posicion del raton en un frame en escala de grises.
+
+		Envuelve a ``_locate`` y, si ``debug`` esta activo, guarda el estado
+		interno del frame en ``debug_log``.
+
+		Args:
+			gray_frame (np.ndarray): Frame en escala de grises.
+
+		Returns:
+			tuple: Par ``(pos, fgmask)``. Ver ``_locate``.
+		"""
+		self._dbg = {"mog2": None, "csrt": None, "final": None, "reason": ""}
+		pos, fgmask = self._locate(gray_frame)
+		if self.debug and self.recording:
+			d = self._dbg
+			self.debug_log.append((
+				len(self.debug_log), self._missing_frames, int(self._lost()),
+				d["mog2"], d["csrt"], d["final"], pos, d["reason"],
+			))
+		return pos, fgmask
+
+	def _locate(self, gray_frame: np.ndarray) -> tuple:
 		"""Localiza la posición del ratón en un frame en escala de grises.
 
 		Ejecuta el pipeline híbrido MOG2 + CSRT descrito en la clase.
@@ -418,6 +501,7 @@ class MouseTracker:
 
 		# 1. Detección MOG2
 		mog2_pos, mog2_bbox, fgmask = self._mog2_detect(blur_frame, active_mask)
+		self._dbg["mog2"] = mog2_pos
 
 		# 2. Actualización CSRT — solo durante grabación.
 		#    Incrementar contador para la ventana de estabilidad.
@@ -429,6 +513,8 @@ class MouseTracker:
 			if (self.use_csrt and self.recording)
 			else None
 		)
+
+		self._dbg["csrt"] = csrt_pos
 
 		# 3. Posición final: CSRT primario (suave), MOG2 para corrección.
 		#
@@ -499,16 +585,27 @@ class MouseTracker:
 			if self.use_csrt and mog2_bbox is not None and not self._csrt_initialized and self.recording:
 				self._init_csrt(gray_frame, mog2_bbox)
 
+		self._dbg["final"] = final_pos
+
 		if final_pos is None:
+			self._dbg["reason"] = "sin_deteccion"
+			self._note_gap()
 			return self._interpolate(fgmask)
 
 		# 5. Filtro de salto — solo durante grabación, basado en trayectoria.
 		#    Rechaza teleportaciones grandes (>max_jump) que indican falso positivo
 		#    lejano o bug del CSRT. El filtro de confirmación (paso 6) cubre los
 		#    falsos positivos cercanos que este filtro no alcanza.
-		if self.recording and self.trajectory:
+		#    Si el raton esta perdido (mas de max_missing_frames frames), el
+		#    ultimo punto ya no sirve de referencia: se omite este filtro y la
+		#    readquisicion la decide el filtro de confirmacion (reacquire_frames).
+		#    Sin esto, un raton que reaparece lejos queda rechazado para siempre.
+		perdido = self._lost()
+		if self.recording and self.trajectory and not perdido:
 			last = self.trajectory[-1]
 			if np.hypot(final_pos[0] - last[0], final_pos[1] - last[1]) > self.max_jump:
+				self._dbg["reason"] = "salto_rechazado"
+				self._note_gap()
 				return self._interpolate(fgmask)
 
 		# 6. Actualizar estado
@@ -520,15 +617,23 @@ class MouseTracker:
 			if confirmed is None:
 				# Posición aún pendiente de confirmación: repetir última conocida
 				# para no introducir un punto falso en la trayectoria.
+				self._dbg["reason"] = "confirmacion_pendiente"
 				return self._interpolate(fgmask)
+			if perdido and self.trajectory:
+				last = self.trajectory[-1]
+				if np.hypot(confirmed[0] - last[0], confirmed[1] - last[1]) > self.max_jump:
+					# Readquirido lejos: el paso desde el ultimo punto no es movimiento real
+					self.trajectory_breaks.append(len(self.trajectory))
 			self.trajectory.append(confirmed)
 			self._last_known_position = confirmed
 			self._missing_frames = 0
+			self._dbg["reason"] = "ok_readquirido" if perdido else "ok"
 			return confirmed, fgmask
 
 		# Durante warmup: actualizar ancla para que MOG2 seleccione por
 		# proximidad desde el primer frame grabado, pero sin tocar la trayectoria.
 		self._last_known_position = final_pos
+		self._dbg["reason"] = "calentamiento"
 		return None, fgmask
 
 	# ------------------------------------------------------------------
@@ -564,13 +669,19 @@ class MouseTracker:
 	def get_total_distance(self) -> float:
 		"""Calcula la distancia total recorrida en la trayectoria grabada.
 
+		No suma los pasos que cruzan un corte de ``trajectory_breaks`` (tramo
+		donde se perdio al raton y se readquirio lejos).
+
 		Returns:
 			float: Distancia total en píxeles. 0.0 si hay menos de 2 puntos.
 		"""
 		if len(self.trajectory) < 2:
 			return 0.0
+		cortes = set(self.trajectory_breaks)
 		total = 0.0
 		for i in range(1, len(self.trajectory)):
+			if i in cortes:
+				continue
 			dx = self.trajectory[i][0] - self.trajectory[i - 1][0]
 			dy = self.trajectory[i][1] - self.trajectory[i - 1][1]
 			total += (dx * dx + dy * dy) ** 0.5

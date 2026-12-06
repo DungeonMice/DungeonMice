@@ -8,6 +8,7 @@
     "hitbox_size":        10,
     "kernel_size":        5,
     "blur_size":          0,
+    "use_csrt":           true,
     "regions": [
         {
             "type":              "CircularFractionRegion",

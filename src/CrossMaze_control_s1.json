@@ -8,8 +8,9 @@
     "hitbox_size":        40,
     "kernel_size":        15,
     "blur_size":          9,
-    "mog_threshold":      35,
+    "mog_threshold":      50,
     "recording_lr":       0.003,
+    "use_csrt":           true,
     "regions": [
         {
             "type":              "PolygonRegion",

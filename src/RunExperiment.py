@@ -33,7 +33,7 @@ def load_config(folder: str) -> dict:
 	config = {}
 	config_path = os.path.join(folder, "config.txt")
 	if not os.path.exists(config_path):
-		print("No se encontro config.txt — usando start_time del input para todos los videos.")
+		print("No se encontro config.txt - usando start_time del input para todos los videos.")
 		return config
 	with open(config_path, encoding="utf-8") as f:
 		for line in f:
@@ -46,121 +46,150 @@ def load_config(folder: str) -> dict:
 	return config
 
 
-def process_single_video(video_path: str, labyrinth) -> tuple:
-	"""Procesa un único video y retorna los eventos registrados.
+def process_single_video(video_path: str, labyrinth, show: bool = True) -> tuple:
+	"""Procesa un unico video y retorna los eventos registrados.
 
 	Args:
 		video_path: Ruta al archivo de video.
-		labyrinth: Objeto ``Labyrinth`` con los parámetros del experimento.
+		labyrinth: Objeto ``Labyrinth`` con los parametros del experimento.
+		show: Si es True abre las ventanas ``frame`` y ``fgmask`` mientras
+			procesa. Con False corre sin interfaz (mas rapido).
 
 	Returns:
-		Tupla ``(events, trajectory_x, trajectory_y, first_frame)`` donde:
+		Tupla ``(events, trajectory_x, trajectory_y, trajectory_breaks,
+		trajectory_time, first_frame, recording_duration)`` donde:
 
 		- ``events``: dict ``{region_id: ZoneState}`` con los estados de cada
-		  región al finalizar el video, o None si no se pudo leer el video.
+		  region al finalizar el video, o None si no se pudo leer el video.
 		- ``trajectory_x``: lista de coordenadas x de la trayectoria.
 		- ``trajectory_y``: lista de coordenadas y de la trayectoria.
+		- ``trajectory_breaks``: indices de la trayectoria donde empieza un
+		  tramo nuevo tras readquirir al raton lejos del ultimo punto.
+		- ``trajectory_time``: timestamp en segundos de cada punto.
 		- ``first_frame``: primer frame del video como np.ndarray para generar
 		  la imagen de trayectoria, o None si no se pudo leer.
+		- ``recording_duration``: segundos grabados (sin el calentamiento).
 	"""
+	failure = (None, [], [], [], [], None, 0.0)
+
 	# Reiniciar trayectoria para este video
-	labyrinth.trajectory_x    = []
-	labyrinth.trajectory_y    = []
-	labyrinth.trajectory_time = []
+	labyrinth.trajectory_x      = []
+	labyrinth.trajectory_y      = []
+	labyrinth.trajectory_time   = []
+	labyrinth.trajectory_breaks = []
 
 	# --- Abrir video ---
-	cap    = cv2.VideoCapture(video_path)
-	fps    = int(cap.get(cv2.CAP_PROP_FPS))
-	print(fps)
+	cap = cv2.VideoCapture(video_path)
+	if not cap.isOpened():
+		print(f"No se pudo abrir el video {video_path}")
+		return failure
+	fps = float(cap.get(cv2.CAP_PROP_FPS))
+	if fps <= 0:
+		print(f"El video {video_path} reporta un FPS invalido")
+		cap.release()
+		return failure
+	print(f"FPS: {fps}")
 	width  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
 	height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 	labyrinth.fps = fps
 
-	# Guardar primer frame antes del loop para imagen de trayectoria
-	ret, first_frame = cap.read()
-	if not ret:
-		print(f"No se pudo leer el primer frame de {video_path}")
-		return None, [], [], None
-	cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # rebobinar al inicio
-
-	# Construir máscara del área válida del laberinto a partir de las regiones.
-	# Restringe la detección a la zona del laberinto y descarta artefactos de borde.
-	valid_mask = labyrinth.get_valid_mask(height, width)
-
-	frame_idx  = 0
-	tracker    = MouseTracker(
-		min_area=labyrinth.min_detection_area,
-		kernel_size=labyrinth.kernel_size,
-		blur_size=labyrinth.blur_size,
-		mog_threshold=labyrinth.mog_threshold,
-		recording_lr=labyrinth.recording_lr,
-		use_csrt=labyrinth.use_csrt,
-		mog_history=labyrinth.mog_history,
-	)
-	tracker.set_valid_mask(valid_mask)
-	logic      = EventLogic(labyrinth.regions, hitbox_size=labyrinth.hitbox_size)
-	visualizer = ExperimentVisualizer(labyrinth.regions, hitbox_size=labyrinth.hitbox_size)
-
-	cv2.namedWindow("frame", cv2.WINDOW_NORMAL)
-	cv2.resizeWindow("frame", width, height)
-	cv2.namedWindow("fgmask", cv2.WINDOW_NORMAL)
-	cv2.resizeWindow("fgmask", width, height)
-
-	# --- Loop principal ---
-	while True:
-		ret, frame = cap.read()
+	try:
+		# Guardar primer frame antes del loop para imagen de trayectoria
+		ret, first_frame = cap.read()
 		if not ret:
-			break
+			print(f"No se pudo leer el primer frame de {video_path}")
+			return failure
+		cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # rebobinar al inicio
 
-		frame_idx += 1
-		t = frame_idx / fps
+		# Construir mascara del area valida del laberinto a partir de las regiones.
+		# Restringe la deteccion a la zona del laberinto y descarta artefactos de borde.
+		valid_mask = labyrinth.get_valid_mask(height, width)
 
-		gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-		start_frame = int(labyrinth.start_time * fps)
+		tracker = MouseTracker(**labyrinth.tracker_kwargs())
+		tracker.set_valid_mask(valid_mask)
+		logic      = labyrinth.build_logic()
+		visualizer = ExperimentVisualizer(labyrinth.regions, hitbox_size=labyrinth.hitbox_size)
 
-		if frame_idx == start_frame:
-			tracker.start_recording()
+		start_frame = max(1, int(labyrinth.start_time * fps))
+		end_frame   = int(labyrinth.end_time * fps) if labyrinth.end_time else None
 
-		pos_real, fgmask = tracker.locate(gray)
+		if show:
+			cv2.namedWindow("frame", cv2.WINDOW_NORMAL)
+			cv2.resizeWindow("frame", width, height)
+			cv2.namedWindow("fgmask", cv2.WINDOW_NORMAL)
+			cv2.resizeWindow("fgmask", width, height)
 
-		if frame_idx >= start_frame:
-			logic.update(pos_real, t, frame_idx)
+		frame_idx = 0
+		t = 0.0
 
-		fgmask = visualizer.draw_trajectory_on_mask(
-			fgmask, tracker.trajectory, frame_idx, labyrinth.start_time * fps
-		)
-		visualizer.draw_regions(frame, logic.states)
-		visualizer.draw_hitbox(frame, pos_real, logic.states)
+		# --- Loop principal ---
+		while True:
+			ret, frame = cap.read()
+			if not ret:
+				break
 
-		labyrinth.process_frame(position=pos_real, time=t)
+			frame_idx += 1
+			if end_frame is not None and frame_idx > end_frame:
+				frame_idx -= 1
+				break
+			t = frame_idx / fps
 
-		cv2.putText(frame, os.path.basename(video_path), (10, 20),
-					cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-		cv2.putText(frame, f"t = {t:.2f} s", (10, 40),
-					cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+			gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-		cv2.imshow("frame", frame)
-		cv2.imshow("fgmask", fgmask)
+			if frame_idx == start_frame:
+				tracker.start_recording()
 
-		if cv2.waitKey(1) & 0xFF == 27:
-			break
+			pos_real, fgmask = tracker.locate(gray)
 
-	cap.release()
-	cv2.destroyAllWindows()
+			if frame_idx >= start_frame:
+				logic.update(pos_real, t, frame_idx)
 
-	# Duración real grabada: tiempo total del video menos el warmup inicial.
+			labyrinth.process_frame(position=pos_real, time=t)
+
+			if show:
+				fgmask = visualizer.draw_trajectory_on_mask(
+					fgmask,
+					tracker.trajectory,
+					frame_idx,
+					start_frame,
+					trajectory_breaks=tracker.trajectory_breaks,
+				)
+				visualizer.draw_regions(frame, logic.states)
+				visualizer.draw_hitbox(frame, pos_real, logic.states)
+
+				cv2.putText(frame, os.path.basename(video_path), (10, 20),
+							cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+				cv2.putText(frame, f"t = {t:.2f} s", (10, 40),
+							cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+				cv2.imshow("frame", frame)
+				cv2.imshow("fgmask", fgmask)
+
+				if cv2.waitKey(1) & 0xFF == 27:
+					break
+
+		# Cerrar los eventos que sigan abiertos al terminar el video
+		logic.finalize(t, frame_idx)
+	finally:
+		cap.release()
+		if show:
+			cv2.destroyAllWindows()
+
+	# Duracion real grabada: tiempo total procesado menos el warmup inicial.
 	recording_duration = max(0.0, (frame_idx / fps) - labyrinth.start_time)
 
 	return (
 		logic.states,
 		list(labyrinth.trajectory_x),
 		list(labyrinth.trajectory_y),
+		list(tracker.trajectory_breaks),
+		list(labyrinth.trajectory_time),
 		first_frame,
 		recording_duration,
 	)
 
 
-def main(labyrinth) -> None:
+def main(labyrinth, show: bool = True) -> None:
 	"""Procesa uno o varios videos según si ``video_path`` es un archivo o carpeta.
 
 	Si existe un ``config.txt`` en la carpeta, usa el ``start_time`` definido
@@ -170,6 +199,7 @@ def main(labyrinth) -> None:
 
 	Args:
 		labyrinth: Objeto ``Labyrinth`` con los parámetros del experimento.
+		show: Si es False procesa sin abrir ventanas.
 	"""
 	extensions = ('.mp4', '.avi', '.mov', '.mkv')
 	video_path = labyrinth.video_path
@@ -204,18 +234,23 @@ def main(labyrinth) -> None:
 		labyrinth.start_time = config.get(video_name, default_start_time)
 		print(f"\nProcesando: {video_name} (start_time={labyrinth.start_time}s)")
 
-		events, traj_x, traj_y, first_frame, recording_duration = process_single_video(video_file, labyrinth)
+		(events, traj_x, traj_y, traj_breaks, traj_time,
+		 first_frame, recording_duration) = process_single_video(video_file, labyrinth, show=show)
 
 		if events is None:
 			print(f"[ADVERTENCIA] Se omite {video_name}: no se pudo leer el video.")
 			continue
 
 		all_results[video_name]             = events
-		all_trajectories[video_name]        = (traj_x, traj_y)
+		all_trajectories[video_name]        = (traj_x, traj_y, traj_breaks, traj_time)
 		all_video_paths[video_name]         = video_file
 		all_first_frames[video_name]        = first_frame
 		all_start_times[video_name]         = labyrinth.start_time
 		all_recording_durations[video_name] = recording_duration
+
+	if not all_results:
+		print("No se proceso ningun video: no hay resultados que guardar.")
+		return
 
 	labyrinth.process_video(
 		all_results=all_results,

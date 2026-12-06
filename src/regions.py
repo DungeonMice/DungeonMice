@@ -368,22 +368,28 @@ class CircularFractionRegion(Region):
 
 		self.angle_start = angle_start % 360
 		self.angle_end = float(angle_end)
+		# Si el usuario dio un angle_end menor o igual al inicio, el sector
+		# cruza 0/360: se le suma una vuelta para que angle_end > angle_start.
+		while self.angle_end <= self.angle_start:
+			self.angle_end += 360.0
 
 	def _angle_in_sector(self, angle: float) -> bool:
-		"""Determina si un ángulo en grados cae dentro del sector.
+		"""Determina si un angulo en grados cae dentro del sector.
 
-		Maneja correctamente los sectores que cruzan el límite 0°/360°.
+		Funciona para cualquier sector, incluidos los que cruzan 0/360 y los
+		que tienen ``angle_end`` mayor a 360. Se mide el angulo relativo al
+		inicio del sector y se compara con la apertura total.
 
 		Args:
-			angle: Ángulo a evaluar en grados, en ``[0, 360)``.
+			angle: Angulo a evaluar en grados, en ``[0, 360)``.
 
 		Returns:
-			True si el ángulo está dentro del sector.
+			True si el angulo esta dentro del sector (bordes incluidos).
 		"""
-		if self.angle_start <= self.angle_end:
-			return self.angle_start <= angle <= self.angle_end
-		else:
-			return angle >= self.angle_start or angle <= self.angle_end
+		span = self.angle_end - self.angle_start
+		if span >= 360.0:
+			return True
+		return (angle - self.angle_start) % 360.0 <= span
 
 	def contains(self, point: tuple[float, float]) -> bool:
 		"""Verifica si un punto está dentro del sector circular.

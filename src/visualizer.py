@@ -25,6 +25,10 @@ class ExperimentVisualizer:
 		self.regions = regions
 		self.hitbox_w = hitbox_size
 		self.hitbox_h = hitbox_size
+		# Capa persistente de la trayectoria: solo se dibujan los segmentos
+		# nuevos en cada frame, en vez de redibujar todo (que crece como O(n^2)).
+		self._traj_layer: np.ndarray | None = None
+		self._traj_drawn: int = 1
 
 	def draw_regions(self, frame: np.ndarray, logic_states: dict) -> None:
 		"""Dibuja todas las regiones sobre el frame con color según su estado.
@@ -74,6 +78,7 @@ class ExperimentVisualizer:
 		trajectory: list,
 		frame_idx: int,
 		draw_start_frame: int,
+		trajectory_breaks: list | None = None,
 	) -> np.ndarray:
 		"""Dibuja la trayectoria acumulada sobre la máscara de detección.
 
@@ -85,6 +90,8 @@ class ExperimentVisualizer:
 			trajectory: Lista de puntos ``(x, y)`` de la trayectoria.
 			frame_idx: Índice del frame actual.
 			draw_start_frame: Frame a partir del cual se empieza a dibujar.
+			trajectory_breaks: Índices donde comienza un tramo nuevo. No se
+				dibuja la conexión desde el punto anterior a esos índices.
 
 		Returns:
 			Máscara con la trayectoria dibujada en color cian. Si aún no hay
@@ -93,8 +100,25 @@ class ExperimentVisualizer:
 		"""
 		if len(trajectory) > 1:
 			fgmask_color = cv2.cvtColor(fgmask, cv2.COLOR_GRAY2BGR)
-			for i in range(1, len(trajectory)):
-				cv2.line(fgmask_color, trajectory[i - 1], trajectory[i], (255, 255, 0), 2)
+			breaks = set(trajectory_breaks or [])
+
+			# Reiniciar la capa si cambia el tamano o si la trayectoria se acorto
+			if (
+				self._traj_layer is None
+				or self._traj_layer.shape[:2] != fgmask.shape[:2]
+				or len(trajectory) < self._traj_drawn
+			):
+				self._traj_layer = np.zeros((*fgmask.shape[:2], 3), dtype=np.uint8)
+				self._traj_drawn = 1
+
+			for i in range(self._traj_drawn, len(trajectory)):
+				if i in breaks:
+					continue
+				cv2.line(self._traj_layer, trajectory[i - 1], trajectory[i], (255, 255, 0), 2)
+			self._traj_drawn = len(trajectory)
+
+			painted = self._traj_layer.any(axis=2)
+			fgmask_color[painted] = self._traj_layer[painted]
 			return fgmask_color
 		else:
 			if frame_idx >= draw_start_frame:
@@ -108,6 +132,7 @@ class ExperimentVisualizer:
 		trajectory: list,
 		total_distance: float,
 		output_filename: str,
+		trajectory_breaks: list | None = None,
 	):
 		"""Guarda una imagen con la trayectoria completa sobre el primer frame.
 
@@ -116,6 +141,8 @@ class ExperimentVisualizer:
 			trajectory: Lista de puntos ``(x, y)`` de la trayectoria.
 			total_distance: Distancia total recorrida en píxeles.
 			output_filename: Ruta del archivo de salida.
+			trajectory_breaks: Índices donde comienza un tramo nuevo; se omite
+				la línea que conectaría ese tramo con el anterior.
 
 		Returns:
 			Nombre del archivo guardado, o None si no se pudo generar la imagen.
@@ -131,7 +158,10 @@ class ExperimentVisualizer:
 			region.draw(background, (0, 255, 0), 2)
 
 		# Dibujar trayectoria completa en magenta
+		breaks = set(trajectory_breaks or [])
 		for i in range(1, len(trajectory)):
+			if i in breaks:
+				continue
 			cv2.line(background, trajectory[i - 1], trajectory[i], (255, 0, 255), 2)
 
 		# Marcar inicio (verde) y fin (rojo)
